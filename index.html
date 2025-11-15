@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>micro:bit 레이더</title>
+  <style>
+    body {
+      background: #000;
+      color: #0f0;
+      font-family: system-ui, sans-serif;
+      text-align: center;
+    }
+    h1 {
+      margin-top: 20px;
+      font-size: 24px;
+    }
+    #connect, #disconnect {
+      margin-top: 10px;
+      padding: 8px 16px;
+      border: 1px solid #0f0;
+      background: #000;
+      color: #0f0;
+      cursor: pointer;
+      margin-right: 4px;
+    }
+    #connect:hover, #disconnect:hover {
+      background: #0f0;
+      color: #000;
+    }
+    #status {
+      margin-left: 8px;
+      font-weight: bold;
+    }
+    canvas {
+      margin-top: 20px;
+      border: 1px solid #0f0;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>micro:bit 초음파 레이더</h1>
+  <button id="connect">micro:bit 연결</button>
+  <button id="disconnect">연결 해제</button>
+  <span id="status">연결 대기 중</span>
+
+  <br />
+  <canvas id="radar" width="500" height="500"></canvas>
+
+  <script>
+    // ==== 캔버스 & 레이더 기본 설정 ====
+    const canvas = document.getElementById("radar");
+    const ctx = canvas.getContext("2d");
+    const centerX = canvas.width / 2;
+    const centerY = canvas.height / 2;
+
+    // micro:bit 측정 최대 거리(cm) – 필요에 따라 조절
+    const MAX_RANGE_CM = 200;
+    // 화면에서 사용할 최대 반지름
+    const MAX_RADIUS = 220;
+
+    // "스캔 순간"의 선들을 저장 (각도마다 초록/빨강 선, life 포함)
+    // { gx, gy, rx, ry, life }
+    let traces = [];
+
+    // 현재 스캔 각도
+    let currentAngleDeg = 0;
+    // 현재 각도에서의 마지막 거리
+    let lastDistance = null;
+
+    // ==== Web Serial 관련 ====
+    let port = null;
+    let reader = null;
+    const textDecoder = new TextDecoder();
+    let readBuffer = "";
+    let keepReading = false;
+
+    const statusSpan = document.getElementById("status");
+
+    // 레이더 전체 그리기
+    function drawRadar() {
+      // 배경
+      ctx.fillStyle = "black";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // 동심원 (거리 눈금)
+      ctx.strokeStyle = "rgba(0,255,0,0.3)";
+      ctx.lineWidth = 1;
+      for (let r = 50; r <= MAX_RADIUS; r += 50) {
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // 십자선
+      ctx.beginPath();
+      ctx.moveTo(centerX - MAX_RADIUS, centerY);
+      ctx.lineTo(centerX + MAX_RADIUS, centerY);
+      ctx.moveTo(centerX, centerY - MAX_RADIUS);
+      ctx.lineTo(centerX, centerY + MAX_RADIUS);
+      ctx.stroke();
+
+      // === 지금까지 찍힌 "스캔 선"들 그리기 (페이드 아웃) ===
+      for (const t of traces) {
+        const alpha = t.life; // 0~1
+
+        // 시작 → 물체까지 초록선
+        ctx.strokeStyle = `rgba(0,255,0,${alpha})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(centerX, centerY);
+        ctx.lineTo(t.gx, t.gy);
+        ctx.stroke();
+
+        // 물체 → 끝까지 빨간선
+        ctx.strokeStyle = `rgba(255,0,0,${alpha})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(t.gx, t.gy);
+        ctx.lineTo(t.rx, t.ry);
+        ctx.stroke();
+      }
+
+      // === 현재 스캔 라인(실시간) ===
+      const angleRad = (currentAngleDeg * Math.PI) / 180;
+      const sx = centerX + MAX_RADIUS * Math.cos(angleRad);
+      const sy = centerY - MAX_RADIUS * Math.sin(angleRad);
+
+      // 실시간 라인은 전체를 옅은 초록색으로 표시
+      ctx.strokeStyle = "rgba(0,255,0,0.5)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(centerX, centerY);
+      ctx.lineTo(sx, sy);
+      ctx.stroke();
+    }
+
+    // 선들을 서서히 사라지게 (페이드 아웃)
+    // life를 0.98씩 감소 → 꽤 오래 남았다가 서서히 사라짐
+    setInterval(() => {
+      traces = traces
+        .map(t => ({ ...t, life: t.life * 0.88 }))
+        .filter(t => t.life > 0.02);
+      drawRadar();
+    }, 100);
+
+    // micro:bit 연결 버튼
+    document.getElementById("connect").addEventListener("click", async () => {
+      try {
+        if (!("serial" in navigator)) {
+          alert("이 브라우저는 Web Serial API를 지원하지 않습니다.\nChrome 또는 Edge를 사용해주세요.");
+          return;
+        }
+
+        port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+        statusSpan.textContent = "연결됨";
+
+        keepReading = true;
+        reader = port.readable.getReader();
+        readLoop();
+      } catch (err) {
+        console.error(err);
+        statusSpan.textContent = "연결 실패";
+      }
+    });
+
+    // 연결 해제 버튼
+    document.getElementById("disconnect").addEventListener("click", async () => {
+      keepReading = false;
+
+      try {
+        if (reader) {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
+          reader = null;
+        }
+        if (port) {
+          await port.close();
+          port = null;
+        }
+        statusSpan.textContent = "연결 해제됨";
+      } catch (err) {
+        console.error(err);
+        statusSpan.textContent = "해제 오류";
+      }
+    });
+
+    // 시리얼 읽기 루프
+    async function readLoop() {
+      try {
+        while (keepReading) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          if (value) {
+            readBuffer += textDecoder.decode(value);
+
+            const lines = readBuffer.split("\n");
+            readBuffer = lines.pop() || "";
+
+            for (let line of lines) {
+              line = line.trim();
+              if (!line) continue;
+
+              // "각도,거리" 형식
+              const parts = line.split(",");
+              if (parts.length < 2) continue;
+
+              const angle = parseFloat(parts[0]);
+              const distance = parseFloat(parts[1]);
+              if (isNaN(angle) || isNaN(distance)) continue;
+
+              currentAngleDeg = angle;
+              lastDistance = distance;
+
+              // 거리 범위 체크
+              if (distance <= 0 || distance > MAX_RANGE_CM) {
+                // 유효하지 않으면 선 기록 없이 전체 레이더만 갱신
+                drawRadar();
+                continue;
+              }
+
+              // ==== 여기서 "초록 + 빨강" 한 세트를 trace로 저장 ====
+
+              // 물체까지의 거리 비율 및 좌표
+              const ratioObj = distance / MAX_RANGE_CM;
+              const rObj = ratioObj * MAX_RADIUS;
+              const rad = (angle * Math.PI) / 180;
+
+              const gx = centerX + rObj * Math.cos(rad);
+              const gy = centerY - rObj * Math.sin(rad);
+
+              // 전체 반경 끝점 좌표
+              const rx = centerX + MAX_RADIUS * Math.cos(rad);
+              const ry = centerY - MAX_RADIUS * Math.sin(rad);
+
+              traces.push({ gx, gy, rx, ry, life: 1.0 });
+              if (traces.length > 1000) {
+                traces.shift(); // 너무 많아지지 않도록 제한
+              }
+
+              drawRadar();
+            }
+          }
+        }
+      } catch (err) {
+        console.error(err);
+        statusSpan.textContent = "읽기 오류";
+      } finally {
+        if (reader) {
+          try { reader.releaseLock(); } catch {}
+          reader = null;
+        }
+      }
+    }
+
+    // 첫 화면
+    drawRadar();
+  </script>
+</body>
+</html>
